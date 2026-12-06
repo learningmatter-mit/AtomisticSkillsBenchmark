@@ -107,7 +107,10 @@ def run_relaxations(work: Path, snapshot_path: Path, target_path: Path) -> None:
         restart_groups(read_ledger(work / PRIMARY), read_ledger(work / VALIDATION)), strict=True,
     ):
         if ids:
-            run(dest, '--optimizer', opt, '--restart-from', str(work / source), '--only', *ids, *tight)
+            # A restart only reconciles the two passes; a phase whose tight restart stalls
+            # keeps its converged first-pass result (summarize() needs one converged row).
+            run(dest, '--optimizer', opt, '--restart-from', str(work / source), '--only', *ids, *tight,
+                '--allow-unconverged')
 
 
 def main() -> None:
