@@ -1,4 +1,4 @@
-"""Generate a resumable energy ledger for the pinned ECW phase set."""
+"""Generate a resumable energy ledger for the supplied CIF and its Li-P-S competitors."""
 from __future__ import annotations
 
 import argparse
@@ -16,7 +16,7 @@ from ase.filters import FrechetCellFilter
 from ase.optimize import FIRE, LBFGS
 from huggingface_hub import snapshot_download
 from matgl.ext.ase import PESCalculator
-from pymatgen.analysis.structure_matcher import StructureMatcher
+from monty.serialization import loadfn
 from pymatgen.core import Structure
 from pymatgen.io.ase import AseAtomsAdaptor
 
@@ -24,6 +24,7 @@ CHECKPOINT = 'materialyze/TensorNet-PES-MatPES-PBE-2025.2'
 REVISION = '7ac2b90400a87eca7f44c1e7956dca6b1c85e418'
 FILES = ('model.json', 'model.pt', 'state.pt')
 TARGET = 'target_cif'
+CHEMSYS = {'Li', 'P', 'S'}
 # Convergence is defined on physical forces/stresses, not only filter norms.
 DEFAULT_FORCE = 0.01  # eV/Å
 DEFAULT_STRESS = 0.0005  # eV/Å³ (roughly 0.08 GPa)
@@ -33,17 +34,21 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def initial_phases(snapshot: dict, cif: Path) -> list[tuple[str, Structure]]:
-    if sha256(cif) != snapshot['target_cif_sha256']:
-        raise ValueError('CIF differs from the frozen target')
-    phases = {r['id']: Structure.from_dict(r['structure']) for r in snapshot['records']}
-    if len(phases) != len(snapshot['records']):
-        raise ValueError('Repeated phase ID in snapshot')
-    target = Structure.from_file(cif)
-    alias = phases.pop(snapshot['target_summary_id'])
-    if not StructureMatcher(ltol=1e-4, stol=1e-4, angle_tol=0.01, scale=False).fit(target, alias):
-        raise ValueError('Target alias does not match supplied CIF')
-    return [(TARGET, target), *sorted(phases.items(), key=lambda item: (len(item[1]), item[0]))]
+def initial_phases(snapshot: Path, cif: Path) -> list[tuple[str, Structure]]:
+    """The supplied CIF plus every snapshot entry whose elements lie in Li-P-S, keyed by MP ID.
+
+    The snapshot also covers Cl-containing phases, which are outside the target's
+    chemical system and are dropped. The MP entry with the target's own geometry
+    stays in as an ordinary competitor.
+    """
+    phases = {}
+    for entry in loadfn(snapshot):
+        if {str(el) for el in entry.composition} <= CHEMSYS:
+            mid = str(entry.data['material_id'])
+            if mid in phases:
+                raise ValueError(f'Repeated material in snapshot: {mid}')
+            phases[mid] = entry.structure
+    return [(TARGET, Structure.from_file(cif)), *sorted(phases.items(), key=lambda item: (len(item[1]), item[0]))]
 
 
 def relax(structure: Structure, calc: PESCalculator, path: Path, *, optimizer: str,
@@ -96,8 +101,7 @@ def main() -> None:
     args = p.parse_args()
     if min(args.force, args.stress, args.steps) <= 0:
         p.error('convergence thresholds and step limit must be positive')
-    snapshot = json.loads(args.snapshot.read_text())
-    phases = initial_phases(snapshot, args.cif)
+    phases = initial_phases(args.snapshot, args.cif)
     selected = set(args.only) if args.only else {name for name, _ in phases}
     if not selected <= {name for name, _ in phases}:
         p.error('Unknown phase in --only')
